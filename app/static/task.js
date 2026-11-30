@@ -12,6 +12,7 @@ const els = {
   started: document.getElementById("m-started"),
   ended: document.getElementById("m-ended"),
   params: document.getElementById("m-params"),
+  blocked: document.getElementById("m-blocked"),
   error: document.getElementById("m-error"),
   tip: document.getElementById("recover-tip"),
   hitPos: document.getElementById("hit-pos"),
@@ -58,6 +59,13 @@ function renderTask(t) {
   els.started.textContent = fmtTime(t.started_at);
   els.ended.textContent = fmtTime(t.ended_at);
   els.params.textContent = JSON.stringify(t.params_obj || {}, null, 0);
+  if (t.blocked_by) {
+    els.blocked.innerHTML =
+      `目录重叠，等待任务 <a class="link" href="/tasks/${encodeURIComponent(t.blocked_by)}">` +
+      `${t.blocked_by}</a> 释放目录${t.blocked_by_dir ? `（<code>${t.blocked_by_dir}</code>）` : ""}`;
+  } else {
+    els.blocked.textContent = "-";
+  }
   els.error.textContent = t.error || "-";
   els.hitTotal.textContent = t.hit_total;
 
@@ -70,6 +78,9 @@ function renderTask(t) {
       els.tip.hidden = false;
       els.tip.textContent = `巡检以状态 ${t.status} 结束，退出码 ${t.exit_code ?? "-"}：${t.error || "见完整输出"}`;
     }
+  } else if (t.status === "pending" && t.blocked_by) {
+    els.tip.hidden = false;
+    els.tip.textContent = `因目录重叠排队中，阻挡开扫的任务号：${t.blocked_by}；该任务结束后本任务自动开扫。`;
   } else {
     els.tip.hidden = false;
     els.tip.textContent = "巡检进行中，页面每 1.5 秒自动刷新；即使网页重启，任务也会在后台继续。";

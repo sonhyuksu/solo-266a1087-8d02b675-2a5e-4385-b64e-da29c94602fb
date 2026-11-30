@@ -28,6 +28,8 @@ services:
       LOG_ROOT: /logs
       INSPECT_SCRIPT: /app/scripts/inspect_logs.py
       WORKER_POLL_INTERVAL: "1"
+      # 单个 worker 最多同时执行两项巡检；互不重叠的目录同时扫，重叠的串行
+      WORKER_MAX_CONCURRENT: "2"
     volumes:
       - inspector-data:/data
       - ./samples:/logs:ro

@@ -80,6 +80,10 @@ def task_to_dict(task, hit_total: int | None = None) -> dict:
         data["params_obj"] = json.loads(task["params"] or "{}")
     except json.JSONDecodeError:
         data["params_obj"] = {}
+    # 排队中的任务若因目录重叠等待，给出一个阻挡开扫的任务号
+    blocker = storage.find_blocker(task)
+    data["blocked_by"] = blocker["task_no"] if blocker else None
+    data["blocked_by_dir"] = blocker["log_dir"] if blocker else None
     return data
 
 
@@ -104,25 +108,56 @@ def api_directories():
     return jsonify({"log_root": str(LOG_ROOT), "directories": list_log_directories()})
 
 
-@app.post("/api/tasks")
-def api_create_task():
-    payload = request.get_json(silent=True) or {}
-    rel = (payload.get("log_dir") or "").strip()
-    target = _resolve_under_root(rel)
-    if not target.is_dir():
-        abort(400, description="日志目录不存在")
-    if not _has_log_files(target):
-        abort(400, description="该目录下没有 .log/.txt 日志文件")
-
-    params = {
+def _parse_params(payload: dict) -> dict:
+    return {
         "delay": max(0.0, float(payload.get("delay", 0.2) or 0)),
         "fail_at": max(0, int(payload.get("fail_at", 0) or 0)),
         "pattern": str(payload.get("pattern") or "ERROR|FATAL|Exception"),
     }
-    task, created = storage.create_task(str(target), params)
-    _, total = storage.list_hits(task["id"], 1, 0)
-    resp = jsonify({"created": created, "task": task_to_dict(task, total)})
-    resp.status_code = 201 if created else 200
+
+
+def _resolve_log_dir(rel: str) -> Path:
+    target = _resolve_under_root(rel)
+    if not target.is_dir():
+        abort(400, description=f"日志目录不存在: {rel}")
+    if not _has_log_files(target):
+        abort(400, description=f"该目录下没有 .log/.txt 日志文件: {rel}")
+    return target
+
+
+@app.post("/api/tasks")
+def api_create_task():
+    """创建巡检任务，支持单个目录（log_dir）或批量目录（log_dirs 数组）。
+
+    每次调用都创建新任务并按入队先后排队；同目录/父子目录的重叠由 worker
+    按登记的实际路径串行化，互不重叠的目录可同时扫描。
+    """
+    payload = request.get_json(silent=True) or {}
+    raw_dirs = payload.get("log_dirs")
+    if raw_dirs is None:
+        raw_dirs = [payload.get("log_dir", "")]
+    if not isinstance(raw_dirs, list) or not raw_dirs:
+        abort(400, description="log_dirs 必须是非空数组")
+
+    params = _parse_params(payload)
+    # 登记的实际路径：resolve 后再去重，避免同一目录重复入队
+    targets: list[Path] = []
+    for rel in raw_dirs:
+        target = _resolve_log_dir(str(rel or "").strip())
+        if target not in targets:
+            targets.append(target)
+
+    created = []
+    for target in targets:
+        task, _ = storage.create_task(str(target), params)
+        _, total = storage.list_hits(task["id"], 1, 0)
+        created.append(task_to_dict(task, total))
+
+    if len(created) == 1:
+        resp = jsonify({"created": True, "task": created[0]})
+    else:
+        resp = jsonify({"created": True, "tasks": created, "count": len(created)})
+    resp.status_code = 201
     return resp
 
 

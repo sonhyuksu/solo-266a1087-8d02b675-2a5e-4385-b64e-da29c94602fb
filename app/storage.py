@@ -46,12 +46,14 @@ CREATE TABLE IF NOT EXISTS hits (
     FOREIGN KEY(task_id) REFERENCES tasks(id)
 );
 
--- 同一目录只允许存在一个未结束（pending/running）的巡检任务
-CREATE UNIQUE INDEX IF NOT EXISTS idx_task_active_dir
-    ON tasks(log_dir) WHERE status IN ('pending','running');
+-- 任务按入队顺序（自增 id）调度；同目录允许排队多个巡检，由 worker 串行化。
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_hits_task ON hits(task_id, seq);
 """
+
+# 旧版本用部分唯一索引限制“同目录只允许一个未结束任务”，新规则允许同目录
+# 排队多个巡检（按入队先后串行），启动时把旧索引迁移掉。
+_LEGACY_INDEX = "idx_task_active_dir"
 
 _local = threading.local()
 
@@ -85,6 +87,10 @@ def init_db():
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     if "params" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN params TEXT NOT NULL DEFAULT '{}'")
+    # 兼容旧库：移除“同目录唯一未结束任务”的部分唯一索引
+    indexes = {r["name"] for r in conn.execute("PRAGMA index_list(tasks)").fetchall()}
+    if _LEGACY_INDEX in indexes:
+        conn.execute(f"DROP INDEX IF EXISTS {_LEGACY_INDEX}")
     conn.commit()
 
 
@@ -96,14 +102,18 @@ def output_path_for(task_no: str) -> Path:
     return OUTPUT_DIR / f"{task_no}.log"
 
 
-def get_active_task(log_dir: str):
-    conn = get_db()
-    cur = conn.execute(
-        "SELECT * FROM tasks WHERE log_dir=? AND status IN ('pending','running') "
-        "ORDER BY id LIMIT 1",
-        (log_dir,),
-    )
-    return cur.fetchone()
+def dirs_overlap(dir_a: str, dir_b: str) -> bool:
+    """两个已登记的实际路径是否为同一目录或父子目录。
+
+    登记的路径在创建任务时已 resolve 为绝对真实路径，这里按路径分量判定，
+    避免字符串前缀把 /logs/a-b 误判为 /logs/a 的子目录。
+    """
+    if not dir_a or not dir_b:
+        return False
+    parts_a = Path(dir_a).parts
+    parts_b = Path(dir_b).parts
+    short, long_ = (parts_a, parts_b) if len(parts_a) <= len(parts_b) else (parts_b, parts_a)
+    return long_[: len(short)] == short
 
 
 def get_task_by_no(task_no: str):
@@ -122,52 +132,98 @@ def get_latest_task(log_dir: str | None = None):
 
 
 def create_task(log_dir: str, params: dict | None = None):
-    """创建巡检任务；若该目录已有未结束任务则直接返回原任务（去重）。"""
+    """创建巡检任务并按入队先后排队（同一目录允许排队多个，调度时串行）。"""
     conn = get_db()
-    existing = get_active_task(log_dir)
-    if existing:
-        return existing, False
     task_no = new_task_no()
     out = output_path_for(task_no)
-    try:
-        conn.execute(
-            "INSERT INTO tasks(task_no, log_dir, status, created_at, output_file, params) "
-            "VALUES(?,?, 'pending', ?, ?, ?)",
-            (task_no, log_dir, time.time(), str(out),
-             json.dumps(params or {}, ensure_ascii=False)),
-        )
-        conn.commit()
-    except sqlite3.IntegrityError:
-        # 并发下唯一部分索引兜底
-        conn.rollback()
-        return get_active_task(log_dir), False
+    conn.execute(
+        "INSERT INTO tasks(task_no, log_dir, status, created_at, output_file, params) "
+        "VALUES(?, ?, 'pending', ?, ?, ?)",
+        (task_no, log_dir, time.time(), str(out),
+         json.dumps(params or {}, ensure_ascii=False)),
+    )
+    conn.commit()
     out.touch()
     return get_task_by_no(task_no), True
 
 
-def claim_next_task(pid: int):
-    """原子地认领一个最老的 pending 任务并置为 running。"""
+def find_blocker(task) -> dict | None:
+    """返回阻挡该 pending 任务开扫的任务信息（任务号 + 目录），无阻挡返回 None。
+
+    阻挡者包括：正在运行的任务，以及入队更早（id 更小）的排队任务，
+    只要其登记路径与本任务是同一目录或父子目录即构成阻挡。
+    """
+    if task is None or task["status"] != "pending":
+        return None
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT task_no, log_dir FROM tasks "
+        "WHERE status IN ('pending','running') AND id < ? ORDER BY id",
+        (task["id"],),
+    ).fetchall()
+    running = conn.execute(
+        "SELECT id, task_no, log_dir FROM tasks WHERE status='running' ORDER BY id"
+    ).fetchall()
+    # 正在运行的任务 id 可能更大（更早入队的任务先被认领），单独合并去重
+    seen = {r["task_no"] for r in rows}
+    candidates = list(rows) + [r for r in running if r["task_no"] not in seen]
+    for row in candidates:
+        if dirs_overlap(task["log_dir"], row["log_dir"]):
+            return {"task_no": row["task_no"], "log_dir": row["log_dir"]}
+    return None
+
+
+def claim_eligible_tasks(pid: int, max_claim: int):
+    """在一个事务内按调度规则认领最多 max_claim 个可立即开扫的 pending 任务。
+
+    规则（入队先后 = 自增 id 顺序）：
+    - 正在运行的任务占用名额，且其登记路径加入“占用目录”集合；
+    - pending 任务按 id 升序逐个判断，与任一运行中任务或更早排队任务的
+      登记路径重叠（同目录/父子目录）则跳过；
+    - 不重叠且仍有名额的任务原子置为 running 并返回。
+    """
     conn = get_db()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE status='pending' ORDER BY id LIMIT 1"
-        ).fetchone()
-        if row is None:
-            conn.commit()
-            return None
-        conn.execute(
-            "UPDATE tasks SET status='running', started_at=?, pid=?, heartbeat_at=? "
-            "WHERE id=?",
-            (time.time(), pid, time.time(), row["id"]),
-        )
-        # 清理上一次异常中断可能残留的命中记录，重新扫描
-        conn.execute("DELETE FROM hits WHERE task_id=?", (row["id"],))
+        running = conn.execute(
+            "SELECT id, task_no, log_dir FROM tasks WHERE status='running' ORDER BY id"
+        ).fetchall()
+        running_dirs = [r["log_dir"] for r in running]
+        free_slots = max(0, max_claim - len(running))
+        claimed = []
+        if free_slots:
+            pending = conn.execute(
+                "SELECT * FROM tasks WHERE status='pending' ORDER BY id"
+            ).fetchall()
+            # blocked_dirs 累积更早排队任务的目录：被跳过的任务继续占位，
+            # 保证后面的任务不能越过它先跑。
+            blocked_dirs = list(running_dirs)
+            for row in pending:
+                if free_slots == 0:
+                    break
+                if any(dirs_overlap(row["log_dir"], d) for d in blocked_dirs):
+                    blocked_dirs.append(row["log_dir"])
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET status='running', started_at=?, pid=?, "
+                    "heartbeat_at=? WHERE id=?",
+                    (time.time(), pid, time.time(), row["id"]),
+                )
+                # 清理上一次异常中断可能残留的命中记录，重新扫描
+                conn.execute("DELETE FROM hits WHERE task_id=?", (row["id"],))
+                claimed.append(row["task_no"])
+                blocked_dirs.append(row["log_dir"])
+                free_slots -= 1
         conn.commit()
     except Exception:
         conn.rollback()
         raise
-    return get_task_by_no(row["task_no"])
+    if not claimed:
+        return []
+    placeholders = ",".join("?" for _ in claimed)
+    return conn.execute(
+        f"SELECT * FROM tasks WHERE task_no IN ({placeholders}) ORDER BY id", claimed
+    ).fetchall()
 
 
 def heartbeat(task_id: int, pid: int):

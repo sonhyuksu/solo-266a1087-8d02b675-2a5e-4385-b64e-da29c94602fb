@@ -118,3 +118,19 @@ input {
 }
 a.link { color: #2563eb; text-decoration: none; }
 a.link:hover { text-decoration: underline; }
+.hint { font-size: 12px; font-weight: normal; color: #6b7280; }
+.selected-dirs {
+  margin: 0 0 14px;
+  padding: 10px 14px 10px 30px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  font-size: 13px;
+  max-height: 160px;
+  overflow: auto;
+}
+.selected-dirs li { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.batch-result { margin-top: 16px; border-top: 1px solid #e5e7eb; padding-top: 12px; }
+.batch-result h3 { margin: 0 0 8px; font-size: 14px; }
+.batch-result ul { margin: 0; padding-left: 20px; font-size: 13px; display: grid; gap: 6px; }
+.batch-result code { color: #4b5563; margin-left: 6px; }

@@ -14,12 +14,20 @@
 
 <main>
   <section class="card">
-    <h2>1. 选择样例日志目录</h2>
+    <h2>1. 选择样例日志目录
+      <span class="hint">勾选多个目录可一次提交多项巡检（互不重叠的目录同时扫，重叠的按入队先后串行）</span>
+    </h2>
     <table id="dir-table">
-      <thead><tr><th>目录（相对路径）</th><th>最近一次巡检</th><th>操作</th></tr></thead>
+      <thead><tr>
+        <th style="width:36px"><input type="checkbox" id="check-all" title="全选/全不选"></th>
+        <th>目录（相对路径）</th>
+        <th>最近一次巡检</th>
+        <th>操作</th>
+      </tr></thead>
       <tbody>
       {% for d in dirs %}
         <tr>
+          <td><input type="checkbox" class="dir-check" data-rel="{{ d.rel }}" data-name="{{ d.name }}"></td>
           <td class="dir-name" style="padding-left:{{ d.depth * 18 }}px">
             📁 {{ d.name }}
           </td>
@@ -29,7 +37,7 @@
           </td>
         </tr>
       {% else %}
-        <tr><td colspan="3">日志根目录下没有找到 .log/.txt 文件</td></tr>
+        <tr><td colspan="4">日志根目录下没有找到 .log/.txt 文件</td></tr>
       {% endfor %}
       </tbody>
     </table>
@@ -37,7 +45,8 @@
 
   <section class="card" id="launch-card" hidden>
     <h2>2. 启动巡检</h2>
-    <p>已选目录：<code id="selected-dir"></code></p>
+    <p>已选目录（<b id="selected-count">0</b> 项）：</p>
+    <ul id="selected-dirs" class="selected-dirs"></ul>
     <div class="form-grid">
       <label>每行扫描停顿（秒，放慢扫描）
         <input type="number" id="delay" value="0.2" min="0" step="0.1">
@@ -52,6 +61,10 @@
     <div class="actions">
       <button id="start-btn" class="primary">启动巡检</button>
       <span id="start-msg" class="msg"></span>
+    </div>
+    <div id="batch-result" class="batch-result" hidden>
+      <h3>已入队任务（点击任务号查看详情）</h3>
+      <ul id="batch-result-list"></ul>
     </div>
   </section>
 </main>
